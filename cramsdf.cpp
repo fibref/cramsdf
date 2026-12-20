@@ -134,6 +134,28 @@ std::pair<float, float> Segment::nearest_on_cubic(const Vec2& point) const {
     return { t_min, d2_min };
 }
 
+float Segment::signed_pseudo_dist(const Vec2& point,
+        SegmentType type,
+        WindingOrder winding_order,
+        std::pair<float, float> nearest) const {
+    auto [t, d2] = nearest;
+
+    if (t > 0.0f && t < 1.0f) {
+        Vec2 pq = at(t, type) - point;
+        Vec2 tg = tangent(t, type);
+        bool outside = (cross(pq, tg) > 0) ^ winding_order;
+        return outside ? sqrt(d2) : -sqrt(d2);
+    } else { // Nearest point is at a segment's endpoint.
+        Vec2 pq = (t == 0.0f ? p0 : p3) - point;
+        Vec2 tg = t == 0.0f ? entry() : exit();
+        float cross_product = cross(pq, tg);
+        bool outside = (cross_product > 0) ^ winding_order;
+
+        float pseudo_dist2 = cross_product * cross_product / tg.len2();
+        return outside ? sqrt(pseudo_dist2) : -sqrt(pseudo_dist2);
+    }
+}
+
 Vec2 Segment::at(float t, SegmentType type) const {
     switch (type) {
     case Line: return p0 + (p3 - p0) * t;
@@ -185,6 +207,88 @@ float Shape::signed_dist(const Vec2& point) const {
     }
 }
 
+std::pair<float, bool> Shape::signed_dist_with_convexity(const Vec2& point) const {
+    float min_dist2 = std::numeric_limits<float>::max();
+    float min_t = 0.0f;
+    unsigned min_index = 0;
+
+    for (unsigned i = 0; i < segments.size(); ++i) {
+        auto [t, dist2] = segments[i].dist2(point, types[i]);
+        if (dist2 < min_dist2) {
+            min_dist2 = dist2;
+            min_t = t;
+            min_index = i;
+        }
+    }
+
+    bool is_convex;
+    if (min_t < 0.5f) {
+        Vec2 a = segments[prev(min_index)].exit();
+        Vec2 b = segments[min_index].entry();
+        is_convex = (cross(a, b) < 0.0f) ^ winding_order;
+    } else {
+        Vec2 a = segments[min_index].exit();
+        Vec2 b = segments[next(min_index)].entry();
+        is_convex = (cross(a, b) < 0.0f) ^ winding_order;
+    }
+
+    if (min_t > 0.0f && min_t < 1.0f) {
+        Vec2 pq = segments[min_index].at(min_t, types[min_index]) - point;
+        Vec2 tg = segments[min_index].tangent(min_t, types[min_index]);
+        bool outside = (cross(pq, tg) > 0) ^ winding_order;
+        float dist =  outside ? sqrt(min_dist2) : -sqrt(min_dist2);
+        return { dist, is_convex };
+    } else { // Nearest point is at a segment's endpoint.
+        auto [a, b] = min_t == 0.0f ?
+            std::pair(segments[prev(min_index)].exit(), segments[min_index].entry()) :
+            std::pair(segments[min_index].exit(), segments[next(min_index)].entry());
+        if (-dot(a, b) < std::cos(3) * a.len() * b.len()) {
+            Vec2 q = min_t == 0.0f ? segments[min_index].p0 : segments[min_index].p3;
+            Vec2 pq = q - point;
+            Vec2 tg = a + b;
+            bool outside = (cross(pq, tg) > 0) ^ winding_order;
+            float dist = outside ? sqrt(min_dist2) : -sqrt(min_dist2);
+            return { dist, is_convex };
+        }
+        float dist = is_convex ? sqrt(min_dist2) : -sqrt(min_dist2);
+        return { dist, is_convex };
+    }
+}
+
+std::pair<float, float> Shape::signed_pseudo_dist_splitted(const Vec2& point) const {
+    float min_dist2_p1 = std::numeric_limits<float>::max();
+    float min_t_p1 = 0.0f;
+    unsigned min_index_p1 = 0;
+
+    for (unsigned i = 0; i < segments.size(); i += 2) {
+        auto [t, dist2] = segments[i].dist2(point, types[i]);
+        if (dist2 < min_dist2_p1) {
+            min_dist2_p1 = dist2;
+            min_t_p1 = t;
+            min_index_p1 = i;
+        }
+    }
+
+    float min_dist2_p2 = std::numeric_limits<float>::max();
+    float min_t_p2 = 0.0f;
+    unsigned min_index_p2 = 0;
+
+    for (unsigned i = 1; i < segments.size(); i += 2) {
+        auto [t, dist2] = segments[i].dist2(point, types[i]);
+        if (dist2 < min_dist2_p2) {
+            min_dist2_p2 = dist2;
+            min_t_p2 = t;
+            min_index_p2 = i;
+        }
+    }
+
+    float pseudu_dist_p1 = segments[min_index_p1].signed_pseudo_dist(
+        point, types[min_index_p1], winding_order, { min_t_p1, min_dist2_p1 });
+    float pseudu_dist_p2 = segments[min_index_p2].signed_pseudo_dist(
+        point, types[min_index_p2], winding_order, { min_t_p2, min_dist2_p2 });
+    return { pseudu_dist_p1, pseudu_dist_p2 };
+}
+
 std::pair<Vec2, Vec2> Shape::cbounds() const {
     float x_min = std::numeric_limits<float>::max();
     float x_max = std::numeric_limits<float>::lowest();
@@ -213,7 +317,7 @@ void Shape::sdf(unsigned spread, unsigned char* buffer, unsigned width, unsigned
 
     Vec2 pen = Vec2(bl.x - spread * px_len, bl.y - spread * px_len) + Vec2(0.5f * px_len, 0.5f * px_len);
     for (unsigned i = 0; i < height; ++i) {
-        pen.x = bl.x - spread * px_len;
+        pen.x = bl.x - spread * px_len + 0.5f * px_len;
         for (unsigned j = 0; j < width; ++j) {
             float d = signed_dist(pen);
             int value = std::clamp(static_cast<int>(d * 127.5f / (spread * px_len) + 128.0f), 0, 255);
@@ -236,9 +340,7 @@ struct Angle {
 // op: The vector from the angle's origin to the point being evaluated.
 std::pair<float, float> resolve_angle(const Angle& angle, const Vec2& op, WindingOrder winding_order) {
     auto dist = [](const Vec2& base, const Vec2& v) {
-        float product = dot(base, v);
-        float dist2 = v.len2() - product * product / base.len2();
-        return std::sqrt(dist2);
+        return std::abs(cross(base, v)) / base.len();
         };
 
     float d0 = dist(angle.entry, op);
@@ -261,7 +363,7 @@ std::pair<float, float> resolve_angle(const Angle& angle, const Vec2& op, Windin
     }
 }
 
-void Shape::cmsdf(unsigned spread, float threshold, unsigned char* buffer, unsigned width, unsigned height) const {
+void Shape::cmsdf_legacy(unsigned spread, float threshold, unsigned char* buffer, unsigned width, unsigned height) const {
     // Collect all angles that are sharper than the threshold angle.
     std::vector<Angle> angles;
     for (unsigned i = 0; i < segments.size(); ++i) {
@@ -282,7 +384,7 @@ void Shape::cmsdf(unsigned spread, float threshold, unsigned char* buffer, unsig
 
     Vec2 pen = Vec2(bl.x - spread * px_len, bl.y - spread * px_len) + Vec2(0.5f * px_len, 0.5f * px_len);
     for (unsigned i = 0; i < height; ++i) {
-        pen.x = bl.x - spread * px_len;
+        pen.x = bl.x - spread * px_len + 0.5f * px_len;
         for (unsigned j = 0; j < width; ++j) {
             // For each pixel, check if it is close to an angle.
             for (const auto& angle : angles) {
@@ -322,6 +424,39 @@ void Shape::cmsdf(unsigned spread, float threshold, unsigned char* buffer, unsig
                 *buffer = static_cast<unsigned char>(value); ++buffer;
             }
 next_iteration:
+            pen.x += px_len;
+        }
+        pen.y += px_len;
+    }
+}
+
+void Shape::cmsdf(unsigned spread, float threshold, unsigned char* buffer, unsigned width, unsigned height) const {
+    auto [bl, tr] = cbounds();
+    float px_len = (tr.x - bl.x) / static_cast<float>(width - 2 * spread);
+
+    Vec2 pen = Vec2(bl.x - spread * px_len, bl.y - spread * px_len) + Vec2(0.5f * px_len, 0.5f * px_len);
+    for (unsigned i = 0; i < height; ++i) {
+        pen.x = bl.x - spread * px_len + 0.5f * px_len;
+        for (unsigned j = 0; j < width; ++j) {
+            auto [d0, d1] = signed_pseudo_dist_splitted(pen);
+            int v0 = std::clamp(static_cast<int>(d0 * 127.5f / (spread * px_len) + 128.0f), 0, 255);
+            int v1 = std::clamp(static_cast<int>(d1 * 127.5f / (spread * px_len) + 128.0f), 0, 255);
+
+            auto [real, is_convex] = signed_dist_with_convexity(pen);
+            int r = std::clamp(static_cast<int>(real * 127.5f / (spread * px_len) + 128.0f), 0, 255);
+            if (is_convex) {
+                v0 = std::min(v0, r);
+                v1 = std::min(v1, r);
+                v0 &= ~1;
+            }
+            else {
+                v0 = std::max(v0, r);
+                v1 = std::max(v1, r);
+                v0 |= 1;
+            }
+
+            *buffer = static_cast<unsigned char>(v0); ++buffer;
+            *buffer = static_cast<unsigned char>(v1); ++buffer;
             pen.x += px_len;
         }
         pen.y += px_len;

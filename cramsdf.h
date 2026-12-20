@@ -77,6 +77,10 @@ public:
         default: return { 0.0f, 0.0f }; // Should never reach here.
         }
     }
+    float signed_pseudo_dist(const Vec2& point,
+        SegmentType type,
+        WindingOrder winding_order,
+        std::pair<float, float> nearest) const;
     Vec2 at(float t, SegmentType type) const;
     Vec2 tangent(float t, SegmentType type) const;
 
@@ -95,9 +99,12 @@ public:
     WindingOrder winding_order;
 
     float signed_dist(const Vec2& point) const;
+    std::pair<float, bool> signed_dist_with_convexity(const Vec2& point) const;
+    std::pair<float, float> signed_pseudo_dist_splitted(const Vec2& point) const;
     std::pair<Vec2, Vec2> cbounds() const;
     std::pair<unsigned, unsigned> buffer_info(unsigned spread) const;
     void sdf(unsigned spread, unsigned char* buffer, unsigned width, unsigned height) const;
+    void cmsdf_legacy(unsigned spread, float threshold, unsigned char* buffer, unsigned width, unsigned height) const;
     void cmsdf(unsigned spread, float threshold, unsigned char* buffer, unsigned width, unsigned height) const;
 
 private:
